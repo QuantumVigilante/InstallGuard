@@ -1,0 +1,98 @@
+version: 1
+environment:
+  packages: [python-3.12, git, nodejs-22, npm, py3.12-pip, strace]
+
+checks:
+  installguard-smoke:
+    description: Probe the toolchain, pull request checkout, and syscall tracing.
+    script: |
+      python3 - <<'PYTHON'
+      import os
+      import shutil
+      import subprocess
+      import tempfile
+      from pathlib import Path
+
+
+      TOOLS = ("python3", "git", "node", "npm", "pip", "strace")
+      REVISION_ENV = (
+          "CHAINGUARD_BASE_REVISION",
+          "GITHUB_BASE_REF",
+          "GITHUB_HEAD_REF",
+          "GITHUB_REF",
+          "GITHUB_SHA",
+          "GIT_BASE_REF",
+          "GIT_BASE_SHA",
+          "GIT_COMMIT",
+          "PR_BASE_REF",
+          "PR_BASE_SHA",
+          "PR_HEAD_SHA",
+      )
+
+
+      def report(label, command):
+          """Log the exit status and output. Return True on success."""
+          try:
+              result = subprocess.run(command, capture_output=True, text=True,
+                                      errors="replace", timeout=5, check=False)
+          except (OSError, subprocess.TimeoutExpired) as error:
+              print(f"{label}: FAIL ({error})")
+              return False
+
+          if result.returncode != 0:
+              print(f"{label}: FAIL (exit {result.returncode})")
+          else:
+              print(f"{label}: OK")
+          for stream in (result.stdout, result.stderr):
+              for line in stream.splitlines():
+                  print(f"  {line}")
+          return result.returncode == 0
+
+
+      def main():
+          print("InstallGuard smoke test")
+
+          print("\nToolchain")
+          for tool in TOOLS:
+              report(tool, [tool, "--version"])
+          report("Python pip module", ["python3", "-m", "pip", "--version"])
+
+          print("\nGit checkout")
+          report("Shallow repository", ["git", "rev-parse", "--is-shallow-repository"])
+          report("HEAD and parents", ["git", "show", "-s", "--format=%H %P", "HEAD"])
+          report("Available refs", ["git", "show-ref", "--head"])
+
+          print("\nPR and Git environment")
+          # Print only revision metadata. The check log is visible to repository readers.
+          for name in REVISION_ENV:
+              value = os.environ.get(name)
+              print(f"  {name}={value!r}" if value else f"  {name}=(unset)")
+          base = os.environ.get("CHAINGUARD_BASE_REVISION")
+          if base:
+              report("Chainguard base commit", [
+                  "git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}",
+              ])
+
+          print("\nSyscall tracing")
+          true_command = ["true"] if shutil.which("true") else ["busybox", "true"]
+          try:
+              with tempfile.TemporaryDirectory(prefix="installguard-smoke-", dir="/tmp") as temp:
+                  trace = Path(temp) / "smoke.trace"
+                  if report("strace execution", [
+                      "strace", "-f", "-qq", "-e", "trace=openat,execve", "-o", str(trace),
+                      *true_command,
+                  ]):
+                      if trace.is_file() and trace.stat().st_size:
+                          print("  strace result: PASS (syscall trace captured)")
+                      else:
+                          print("  strace result: FAIL (empty trace)")
+                  else:
+                      print("  strace result: FAIL (see diagnostic above)")
+          except OSError as error:
+              print(f"strace result: FAIL (trace file: {error})")
+
+
+      main()
+      PYTHON
+    trigger: [presubmit]
+    timeout: 2m
