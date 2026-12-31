@@ -1,5 +1,1 @@
-{
-  "dependencies": {
-    "evil-npm-pkg": "file:./demo/evil-npm-pkg"
-  }
-}
+{"private":true}
