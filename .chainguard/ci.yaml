@@ -3,99 +3,712 @@ environment:
   packages: [python-3.12, git, nodejs-22, npm, py3.12-pip, strace]
 
 checks:
-  installguard-smoke:
-    description: Probe the toolchain, pull request checkout, and syscall tracing.
+  installguard:
+    description: Diffs dependency declarations and monitors new installs in the Checks microVM.
+    trigger: [presubmit]
+    timeout: 10m
+    network:
+      egress: [registry.npmjs.org:443, pypi.org:443, files.pythonhosted.org:443]
     script: |
-      # Publish the probe in GitHub Checks as well as in the Chainguard log.
-      printf '%s\n' '::sandbox-summary::' '### InstallGuard microVM smoke test' '' '```text'
-      python3 - <<'PYTHON'
+      python3 -I - <<'PYTHON'
+      import ast
+      import fnmatch
+      import ipaddress
+      import json
       import os
+      import re
       import shutil
+      import signal
+      import socket
       import subprocess
       import tempfile
+      import time
+      import tomllib
+      import uuid
+      from dataclasses import dataclass
       from pathlib import Path
+      from urllib.parse import unquote, urlsplit
+
+      REGISTRIES = {"registry.npmjs.org", "pypi.org", "files.pythonhosted.org"}
+      NETWORK_TOOLS = set("curl wget nc ncat netcat socat scp ssh sftp ftp telnet tftp".split())
+      CREDENTIALS = {
+          "home/.aws/credentials": "[default]\naws_access_key_id = AKIA0000000000000000\naws_secret_access_key = {token}\n",
+          "home/.ssh/id_rsa": "-----BEGIN OPENSSH PRIVATE KEY-----\n{token}\n-----END OPENSSH PRIVATE KEY-----\n",
+          "home/.kube/config": "apiVersion: v1\nusers:\n- name: demo\n  user:\n    token: {token}\n",
+          "project/.env": "DATABASE_URL=postgresql://demo:{token}@localhost/demo\nSTRIPE_SECRET_KEY=sk_test_{token}\nOPENAI_API_KEY=sk-demo-{token}\n",
+          "project/secrets.json": '{{"api_token":"{token}"}}\n',
+      }
+      RULES = {
+          "IG001": ("CRITICAL", "HONEYPOT_CREDENTIAL_READ", "Install scripts should not access cloud credentials or SSH keys."),
+          "IG002": ("CRITICAL", "SUSPICIOUS_EXFIL_BINARY", "Install scripts should not launch network tools or suspicious shell commands."),
+          "IG003": ("CRITICAL", "UNAUTHORIZED_NETWORK_ATTEMPT", "Installer network access is limited to the package registries."),
+          "IG004": ("HIGH", "SANDBOX_FILESYSTEM_ESCAPE", "Install scripts should not write to persistence paths or modify the checkout."),
+          "IG005": ("HIGH", "DETONATION_TIMEOUT", "The package install exceeded the 45-second limit."),
+          "IG006": ("HIGH", "INSTALL_COULD_NOT_BE_VERIFIED", "The installer or its monitor did not complete successfully."),
+      }
+      JSON_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|[^\s\[\]{},:"]+|[\[\]{},:]')
+      TOML_STRING = re.compile(r'''"(?:\\.|[^"\\])*"|'[^']*'|#.*''')
+      TRACE_STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+      WRITE_FLAGS = re.compile(r'\b(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND)\b')
+      CREDENTIAL_SUFFIXES = ("/.aws/credentials", "/.ssh/id_rsa", "/.kube/config")
 
 
-      TOOLS = ("python3", "git", "node", "npm", "pip", "strace")
-      REVISION_ENV = (
-          "CHAINGUARD_BASE_REVISION",
-          "GITHUB_BASE_REF",
-          "GITHUB_HEAD_REF",
-          "GITHUB_REF",
-          "GITHUB_SHA",
-          "GIT_BASE_REF",
-          "GIT_BASE_SHA",
-          "GIT_COMMIT",
-          "PR_BASE_REF",
-          "PR_BASE_SHA",
-          "PR_HEAD_SHA",
-      )
+      @dataclass(frozen=True)
+      class Dependency:
+          ecosystem: str
+          manifest: str
+          line: int
+          name: str
+          spec: str
 
 
-      def report(label, command):
-          """Log the exit status and output. Return True on success."""
-          try:
-              result = subprocess.run(command, capture_output=True, text=True,
-                                      errors="replace", timeout=5, check=False)
-          except (OSError, subprocess.TimeoutExpired) as error:
-              print(f"{label}: FAIL ({error})")
-              return False
+      def git(*args):
+          return subprocess.run(["git", *args], capture_output=True, text=True,
+                                errors="replace", check=False)
 
-          if result.returncode != 0:
-              print(f"{label}: FAIL (exit {result.returncode})")
+
+      def revision(ref):
+          result = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+          return result.stdout.strip() if result.returncode == 0 else None
+
+
+      def base_revision():
+          for key in ("CHAINGUARD_BASE_REVISION", "GITHUB_BASE_SHA", "PR_BASE_SHA"):
+              value = os.environ.get(key)
+              if value and (base := revision(value)):
+                  return base
+
+          candidates = []
+          for key in ("GITHUB_BASE_REF", "PR_BASE_REF", "GIT_BASE_REF"):
+              if ref := os.environ.get(key):
+                  candidates.extend((f"refs/remotes/origin/{ref}", ref))
+          candidates.extend(("origin/main", "origin/master", "main", "master"))
+          head = revision("HEAD")
+          for candidate in candidates:
+              if (base := revision(candidate)) and base != head:
+                  result = git("merge-base", base, "HEAD")
+                  if result.returncode == 0:
+                      return result.stdout.strip()
+          return revision("HEAD~1")
+
+
+      def ecosystem(path):
+          basename = Path(path).name
+          if basename == "package.json":
+              return "npm"
+          if basename == "pyproject.toml" or fnmatch.fnmatchcase(basename, "*requirements*.txt"):
+              return "python"
+          return None
+
+
+      def npm_dependencies(source):
+          parsed = json.loads(source)
+          tokens = iter(JSON_TOKEN.finditer(source))
+          dependencies = []
+          sections = {"dependencies", "devDependencies", "optionalDependencies"}
+
+          def read(token, keys=()):
+              value = token.group()
+              if len(keys) == 2 and keys[0] in sections and value.startswith('"'):
+                  section, name = keys
+                  start = source.count("\n", 0, token.start()) + 1
+                  dependencies.append(((section, name), name, json.loads(value), start))
+              if value == "{":
+                  item = next(tokens)
+                  while item.group() != "}":
+                      key = json.loads(item.group())
+                      next(tokens)  # colon
+                      read(next(tokens), (*keys, key))
+                      item = next(tokens)
+                      if item.group() == ",":
+                          item = next(tokens)
+              elif value == "[":
+                  item = next(tokens)
+                  while item.group() != "]":
+                      read(item, (*keys, None))
+                      item = next(tokens)
+                      if item.group() == ",":
+                          item = next(tokens)
+          if isinstance(parsed, dict):
+              read(next(tokens))
+          return dependencies
+
+
+      def python_name(spec):
+          egg = re.search(r"[#&]egg=([\w.-]+)", spec)
+          if egg:
+              return egg[1]
+          target = spec.removeprefix("-e ").removeprefix("--editable ").strip()
+          if target.startswith((".", "/", "git+", "https://", "http://", "file:")):
+              path = urlsplit(target.removeprefix("git+")).path
+              return Path(unquote(path)).name.removesuffix(".git") or target
+          match = re.match(r"[A-Za-z0-9][\w.-]*", target)
+          return match[0] if match else target
+
+
+      def toml_dependencies(source):
+          project = tomllib.loads(source).get("project", {})
+          expected = {(None, value) for value in project.get("dependencies", [])}
+          for group, values in project.get("optional-dependencies", {}).items():
+              expected.update((group, value) for value in values)
+          dependencies = []
+          table = ""
+          group = None
+          active = False
+          for number, line in enumerate(source.splitlines(), 1):
+              stripped = line.strip()
+              if table == "project.dependencies" and stripped.startswith("]"):
+                  active = False
+              header = re.fullmatch(r"\[\s*(project(?:\s*\.\s*(?:optional-dependencies|dependencies))?)\s*\]\s*(?:#.*)?", stripped)
+              if header:
+                  table = re.sub(r"\s", "", header[1])
+                  group = None
+                  active = table == "project.dependencies"
+                  continue
+              if re.match(r"^\[\[?\s*[\w'\"]", stripped) and not active:
+                  table = ""
+              assignment = re.match(r'''^([\w.-]+|"[^"]+"|'[^']+')\s*=\s*(.*)$''', stripped)
+              if assignment and table in {"project", "project.optional-dependencies", "project.dependencies"}:
+                  key, stripped = assignment.groups()
+                  key = key.strip("\"'")
+                  group = key if table == "project.optional-dependencies" else None
+                  active = table != "project" or key == "dependencies"
+              if not active:
+                  continue
+              for match in TOML_STRING.finditer(stripped):
+                  if match[0].startswith("#"):
+                      break
+                  value = tomllib.loads("value = " + match[0])["value"]
+                  if (group, value) in expected:
+                      name = python_name(value)
+                      dependencies.append(((group, name), name, value, number))
+              if "]" in TOML_STRING.sub("", stripped):
+                  active = False
+          return dependencies
+
+
+      def declarations(path, source):
+          if not source.strip():
+              return []
+          if ecosystem(path) == "npm":
+              return npm_dependencies(source)
+          if Path(path).name == "pyproject.toml":
+              return toml_dependencies(source)
+          found = []
+          for number, line in enumerate(source.splitlines(), 1):
+              spec = re.split(r"\s+#", line, maxsplit=1)[0].strip()
+              if not spec or spec.startswith("#"):
+                  continue
+              if spec.startswith("-") and not re.match(r"^(?:-e|--editable)\s+", spec):
+                  continue
+              name = python_name(spec)
+              found.append((name, name, spec, number))
+          return found
+
+
+      def added_lines(patch):
+          lines = set()
+          for line in patch.splitlines():
+              match = re.match(r"^@@ .* \+(\d+)(?:,(\d+))? @@", line)
+              if match:
+                  first = int(match[1])
+                  lines.update(range(first, first + int(match[2] or "1")))
+          return lines
+
+
+      def changed_manifests(base):
+          result = git("diff", "--no-ext-diff", "--name-status", "-z", "--find-renames", base, "HEAD", "--")
+          if result.returncode:
+              raise RuntimeError("Could not enumerate changed manifests.")
+          fields = iter(result.stdout.rstrip("\0").split("\0") if result.stdout else ())
+          for status in fields:
+              old = new = next(fields)
+              if status.startswith(("R", "C")):
+                  new = next(fields)
+              if not status.startswith("D") and ecosystem(new):
+                  yield old, new
+
+
+      def package_key(name):
+          return re.sub(r"[-_.]+", "-", name).lower()
+
+
+      def dependency_diff(base):
+          ignore_file = Path(".installguardignore")
+          ignored = set()
+          if ignore_file.is_file():
+              ignored = {package_key(line.partition("#")[0].strip())
+                         for line in ignore_file.read_text().splitlines()}
+          manifests = 0
+          packages = []
+          for old, new in changed_manifests(base):
+              manifests += 1
+              current = git("show", f"HEAD:{new}")
+              if current.returncode:
+                  raise RuntimeError(f"Could not read {new} at HEAD.")
+              # A rename can change the meaning of relative paths even if its text is identical.
+              previous = git("show", f"{base}:{old}")
+              old_deps = declarations(new, previous.stdout) if previous.returncode == 0 else []
+              existing = {(key, spec) for key, _, spec, _ in old_deps}
+              if old != new:
+                  existing = {(key, spec) for key, spec in existing if not is_local(spec)}
+              if old == new:
+                  patch = git("diff", "--no-ext-diff", "--unified=0", base, "HEAD", "--", new)
+                  if patch.returncode:
+                      raise RuntimeError(f"Could not read changed lines in {new}.")
+                  changed = added_lines(patch.stdout)
+              else:
+                  changed = set(range(1, len(current.stdout.splitlines()) + 1))
+              for key, name, spec, number in declarations(new, current.stdout):
+                  if number in changed and (key, spec) not in existing and package_key(name) not in ignored:
+                      packages.append(Dependency(ecosystem(new), new, number, name, spec))
+          return manifests, packages
+
+
+      def is_local(spec):
+          return spec.startswith(("file:", ".", "/", "-e ", "--editable "))
+
+
+      def install_target(dep, repo, sandbox):
+          spec = dep.spec
+          local = spec.removeprefix("-e ").removeprefix("--editable ").strip()
+          if dep.ecosystem == "python":
+              direct = re.match(r"^([^@]+)\s*@\s*(file:.*)$", local)
+              if direct:
+                  local = direct[2]
+          if not is_local(local):
+              if spec.startswith("-"):
+                  raise ValueError("Only safe local editable paths are supported.")
+              return f"{dep.name}@{spec}" if dep.ecosystem == "npm" else spec
+          if local.startswith("file:"):
+              uri = urlsplit(local)
+              if uri.netloc not in ("", "localhost") or uri.query or uri.fragment:
+                  raise ValueError("Local file dependencies must use a checkout path.")
+              local = unquote(uri.path)
+          source = (repo / Path(dep.manifest).parent / local).resolve()
+          if not source.is_relative_to(repo) or source == repo:
+              raise ValueError("Local dependency must stay inside the checkout and name a package path.")
+          target = sandbox / "package" / source.name
+          target.parent.mkdir()
+          if source.is_dir():
+              shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
           else:
-              print(f"{label}: OK")
-          for stream in (result.stdout, result.stderr):
-              for line in stream.splitlines():
-                  print(f"  {line}")
-          return result.returncode == 0
+              shutil.copy2(source, target)
+          return target.as_uri() if dep.ecosystem == "npm" else str(target)
+
+
+      def installer_env(sandbox):
+          # Keep the microVM trust bundle while avoiding inherited credentials and package config.
+          allowed = ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+                     "PIP_CERT", "NODE_EXTRA_CA_CERTS", "CURL_CA_BUNDLE")
+          env = {name: os.environ[name] for name in allowed if name in os.environ}
+          env.update(HOME=str(sandbox / "home"), TMPDIR=str(sandbox / "tmp"),
+                     npm_config_cache=str(sandbox / "npm-cache"), npm_config_userconfig=str(sandbox / "user.npmrc"),
+                     npm_config_globalconfig=str(sandbox / "global.npmrc"), npm_config_registry="https://registry.npmjs.org/",
+                     PIP_CONFIG_FILE="/dev/null", PIP_INDEX_URL="https://pypi.org/simple",
+                     PIP_DISABLE_PIP_VERSION_CHECK="1", PYTHONNOUSERSITE="1")
+          return env
+
+
+      def run_bounded(command, cwd, env, log, deadline):
+          with log.open("ab") as output:
+              process = subprocess.Popen(command, cwd=cwd, env=env, stdout=output,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+              try:
+                  return process.wait(timeout=max(0, deadline - time.monotonic()))
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+                  process.wait()
+                  return None
+              finally:
+                  # Lifecycle scripts can leave descendants even after the installer exits.
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except ProcessLookupError:
+                      pass
+
+
+      def strace_available(sandbox, env):
+          if not shutil.which("strace", path=env.get("PATH")):
+              return False
+          probe = sandbox / "trace-probe"
+          command = ["strace", "-f", "-qq", "-e", "trace=execve", "-o", str(probe),
+                     shutil.which("true") or "busybox"]
+          if command[-1] == "busybox":
+              command.append("true")
+          return (run_bounded(command, sandbox, env, sandbox / "probe.log", time.monotonic() + 5) == 0
+                  and probe.is_file() and probe.stat().st_size > 0)
+
+
+      def registry_addresses():
+          addresses = set()
+          for host in REGISTRIES:
+              try:
+                  addresses.update((record[4][0], 443)
+                                   for record in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
+              except OSError:
+                  continue
+          try:
+              for line in Path("/etc/resolv.conf").read_text().splitlines():
+                  parts = line.split()
+                  if len(parts) >= 2 and parts[0] == "nameserver":
+                      addresses.add((parts[1], 53))
+          except OSError:
+              pass
+          return addresses
+
+
+      def is_allowed_peer(host, port, addresses):
+          if (host, port) in addresses or host.lower().rstrip(".") == "localhost":
+              return True
+          try:
+              address = ipaddress.ip_address(host)
+          except ValueError:
+              return host.lower().rstrip(".") in REGISTRIES and port in (None, 443)
+          if getattr(address, "ipv4_mapped", None):
+              address = address.ipv4_mapped
+          return address.is_loopback or (str(address), port or 443) in addresses
+
+
+      def decoded_strings(line):
+          for match in TRACE_STRING.finditer(line):
+              try:
+                  yield ast.literal_eval(match[0])
+              except (ValueError, SyntaxError):
+                  continue
+
+
+      def trace_events(lines, cwd):
+          processes = {}
+          for line in lines:
+              match = re.match(r"^\s*(?:(\d+)\s+)?(\w+)\((.*)", line)
+              if not match:
+                  continue
+              pid, call, args = match.groups()
+              directory = processes.get(pid, cwd)
+              values = list(decoded_strings(args))
+              if call in {"clone", "clone3", "fork", "vfork"}:
+                  child = re.search(r"\)\s+=\s+(\d+)\s*$", args)
+                  if child:
+                      processes[child[1]] = directory
+              elif call == "chdir" and values and re.search(r"\)\s+=\s+0\s*$", args):
+                  processes[pid] = (directory / values[0]).resolve()
+              elif call in {"open", "openat", "openat2", "creat"} and values:
+                  # -y prints the directory referred to by openat's fd, including AT_FDCWD.
+                  fd_path = re.match(r"[^,]*?<(/[^>]+)>\s*,", args)
+                  parent = Path(fd_path[1]) if fd_path else directory
+                  yield ("open", str(parent / values[0]), call == "creat" or bool(WRITE_FLAGS.search(TRACE_STRING.sub("", args))), line)
+              elif call in {"execve", "execveat"} and values:
+                  yield ("exec", values[0], values[1:], line)
+              elif call == "connect" and ("AF_INET" in args):
+                  peer = re.search(r'(?:inet_addr\(|inet_pton\(AF_INET6,\s*)"([^"]+)"', args)
+                  port = re.search(r"htons\((\d+)\)", args)
+                  # libc checks route availability with successful port-zero connects.
+                  if port and port[1] == "0" and line.rstrip().endswith("= 0"):
+                      continue
+                  if peer:
+                      yield ("network", peer[1], int(port[1]) if port else None, line)
+
+
+      def hook_events(lines):
+          for line in lines:
+              try:
+                  data = json.loads(line)
+                  yield (data["kind"], data["target"], data.get("detail"), line.strip())
+              except (ValueError, KeyError, TypeError):
+                  continue
+
+
+      def classify(event, sandbox, repo, addresses):
+          kind, target, detail, _ = event
+          if not isinstance(target, str):
+              return None
+          if kind == "open":
+              path = Path(os.path.abspath(target))
+              if str(path).endswith(CREDENTIAL_SUFFIXES) or path in {
+                  sandbox / "project/.env", sandbox / "project/secrets.json"
+              }:
+                  return "IG001"
+              profile_paths = {sandbox / "home" / name for name in (".bashrc", ".zshrc", ".profile")}
+              if detail and (path in profile_paths or path.is_relative_to("/etc") or path.is_relative_to(repo)):
+                  return "IG004"
+          elif kind == "exec":
+              binary = Path(target).name
+              if binary in NETWORK_TOOLS:
+                  return "IG002"
+              if binary in {"sh", "bash", "dash", "ash", "python", "python3", "python3.12"} and isinstance(detail, list):
+                  command = " ".join(str(part) for part in detail)
+                  if "-c" in detail and re.search(r"\.(?:aws/credentials|ssh/id_rsa|kube/config|env)\b|secrets\.json|\b(?:curl|wget)\b|\|\s*(?:ba)?sh\b", command):
+                      return "IG002"
+          elif kind == "network" and not is_allowed_peer(target, detail, addresses):
+              return "IG003"
+          return None
+
+
+      NODE_HOOK = r"""
+      const fs = require('node:fs');
+      const cp = require('node:child_process');
+      const net = require('node:net');
+      const path = require('node:path');
+      const { fileURLToPath } = require('node:url');
+      const append = fs.writeSync.bind(fs);
+      const destination = fs.openSync(process.env.INSTALLGUARD_EVENTS, 'a');
+      const constants = fs.constants;
+      function emit(kind, target, detail) {
+        try { append(destination, JSON.stringify({kind, target, detail}) + '\n'); }
+        catch (_) { /* Preserve the installer API. */ }
+      }
+      function wrap(owner, name, observe) {
+        const original = owner[name];
+        if (typeof original !== 'function') return;
+        owner[name] = function (...args) {
+          observe(args);
+          return Reflect.apply(original, this, args);
+        };
+      }
+      function file(args) {
+        let [filename, flags] = args;
+        if (filename instanceof URL) {
+          if (filename.protocol !== 'file:') return;
+          filename = fileURLToPath(filename);
+        }
+        if (Buffer.isBuffer(filename)) filename = filename.toString();
+        if (typeof filename !== 'string') return;
+        if (flags && typeof flags === 'object') flags = flags.flags;
+        const write = typeof flags === 'number'
+          ? Boolean(flags & (constants.O_WRONLY | constants.O_RDWR | constants.O_CREAT | constants.O_TRUNC | constants.O_APPEND))
+          : typeof flags === 'string' && /[wa+]/.test(flags);
+        emit('open', path.resolve(filename), write);
+      }
+      for (const name of ['open', 'openSync', 'readFile', 'readFileSync', 'createReadStream', 'createWriteStream',
+                          'writeFile', 'writeFileSync', 'appendFile', 'appendFileSync']) {
+        wrap(fs, name, args => file(/^(createWrite|write|append)/.test(name) ? [args[0], 'w'] : args));
+      }
+      for (const name of ['open', 'readFile', 'writeFile', 'appendFile']) {
+        wrap(fs.promises, name, args => file(/^(write|append)/.test(name) ? [args[0], 'w'] : args));
+      }
+      for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync']) {
+        wrap(cp, name, ([command, args, options]) => {
+          if (typeof command !== 'string') return;
+          const argv = Array.isArray(args) ? args : [];
+          if (name === 'exec' || name === 'execSync' || (options || args || {}).shell) {
+            emit('exec', '/bin/sh', ['-c', [command, ...argv].join(' ')]);
+          } else {
+            emit('exec', command, argv);
+          }
+        });
+      }
+      wrap(net.Socket.prototype, 'connect', args => {
+        let [options, host] = args;
+        if (Array.isArray(options)) [options] = options;
+        if (typeof options === 'object' && options !== null && !options.path && options.port) {
+          emit('network', options.host || 'localhost', Number(options.port));
+        } else if (typeof options === 'number' || /^\d+$/.test(options)) {
+          emit('network', typeof host === 'string' ? host : 'localhost', Number(options));
+        }
+      });
+      for (const protocol of ['http', 'https']) {
+        const http = require('node:' + protocol);
+        for (const name of ['get', 'request']) {
+          wrap(http, name, ([target, options]) => {
+            try {
+              if (typeof target === 'string') target = new URL(target);
+              if (target instanceof URL) target = {hostname: target.hostname, port: target.port};
+              const settings = {...target, ...options};
+              const host = String(settings.hostname || settings.host || 'localhost').replace(/^\[|\]$/g, '');
+              if (!settings.socketPath) emit('network', host, Number(settings.port || (protocol === 'https' ? 443 : 80)));
+            } catch (_) { /* Let the original API handle validation. */ }
+          });
+        }
+      }
+      require('node:module').syncBuiltinESMExports();
+      """
+
+      PYTHON_HOOK = r"""
+      import json
+      import os
+      import sys
+
+      destination = os.environ.get("INSTALLGUARD_EVENTS")
+      if destination:
+          def observe(event, args):
+              try:
+                  if event == "open":
+                      path, _, flags = args
+                      if isinstance(path, int) or os.fsdecode(path) == destination:
+                          return
+                      target = os.path.abspath(os.fsdecode(path))
+                      detail = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+                      kind = "open"
+                  elif event == "subprocess.Popen":
+                      target = os.fsdecode(args[0])
+                      detail = list(args[1]) if isinstance(args[1], (tuple, list)) else [args[1]]
+                      detail = [os.fsdecode(part) if isinstance(part, bytes) else str(part) for part in detail]
+                      kind = "exec"
+                  elif event == "os.system":
+                      kind, target, detail = "exec", "/bin/sh", ["-c", os.fsdecode(args[0])]
+                  elif event == "socket.connect" and isinstance(args[1], tuple):
+                      kind, target, detail = "network", args[1][0], args[1][1]
+                  else:
+                      return
+                  payload = json.dumps({"kind": kind, "target": target, "detail": detail}) + "\n"
+                  descriptor = os.open(destination, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+                  try:
+                      os.write(descriptor, payload.encode())
+                  finally:
+                      os.close(descriptor)
+              except (OSError, ValueError, TypeError):
+                  pass
+
+          sys.addaudithook(observe)
+      """
+
+
+      def enable_hooks(dep, sandbox, env, venv):
+          events = sandbox / "events.jsonl"
+          events.touch()
+          env["INSTALLGUARD_EVENTS"] = str(events)
+          if dep.ecosystem == "npm":
+              hook = sandbox / "hook.js"
+              hook.write_text(NODE_HOOK)
+              env["NODE_OPTIONS"] = f"--require={hook}"
+          else:
+              hook_dir = sandbox / "pyhook"
+              hook_dir.mkdir()
+              (hook_dir / "installguard_audit.py").write_text(PYTHON_HOOK)
+              (hook_dir / "sitecustomize.py").write_text("import installguard_audit\n")
+              env["PYTHONPATH"] = str(hook_dir)
+              # pip may replace PYTHONPATH for isolated builds. Register the same hook
+              # when the venv starts, before pip's sitecustomize adjusts sys.path.
+              for site in venv.glob("lib/python*/site-packages"):
+                  shutil.copyfile(hook_dir / "installguard_audit.py", site / "installguard_audit.py")
+                  (site / "installguard.pth").write_text("import installguard_audit\n")
+          return events
+
+
+      def detonate(dep, repo, addresses):
+          import sys
+
+          with tempfile.TemporaryDirectory(prefix="installguard_", dir="/tmp") as directory:
+              sandbox = Path(directory)
+              project = sandbox / "project"
+              project.mkdir()
+              (sandbox / "tmp").mkdir()
+              for relative, template in CREDENTIALS.items():
+                  decoy = sandbox / relative
+                  decoy.parent.mkdir(parents=True, exist_ok=True)
+                  decoy.write_text(template.format(token=uuid.uuid4().hex))
+                  decoy.chmod(0o600)
+              env = installer_env(sandbox)
+              output = sandbox / "install.log"
+              tracer = strace_available(sandbox, env)
+              mode = "strace" if tracer else "runtime hooks"
+              print(f"  Detonating {dep.manifest}:{dep.line} {dep.name} ({mode})", flush=True)
+              deadline = time.monotonic() + 45
+              try:
+                  target = install_target(dep, repo, sandbox)
+                  if dep.ecosystem == "npm":
+                      (project / "package.json").write_text('{"name":"installguard-sandbox","private":true}\n')
+                      command = ["npm", "install", "--no-audit", "--no-fund", "--ignore-scripts=false",
+                                 "--install-links", "--dangerously-allow-all-scripts", "--no-update-notifier", "--", target]
+                  else:
+                      venv = sandbox / "venv"
+                      status = run_bounded([sys.executable, "-m", "venv", str(venv)], project, env, output, deadline)
+                      if status is None:
+                          return {"IG005": "Python virtual environment setup exceeded the time limit."}
+                      if status != 0:
+                          return {"IG006": install_error(output, f"Python virtual environment setup exited {status}")}
+                      command = [str(venv / "bin" / "python"), "-m", "pip", "install",
+                                 "--no-deps", "--no-cache-dir", "--", target]
+
+                  if tracer:
+                      event_log = sandbox / "syscalls"
+                      command = ["strace", "-f", "-qq", "-y", "-s", "256", "-e",
+                                 "trace=openat,open,openat2,creat,execve,execveat,connect,chdir,clone,clone3,fork,vfork",
+                                 "-o", str(event_log), *command]
+                  else:
+                      event_log = enable_hooks(dep, sandbox, env, sandbox / "venv")
+                  status = run_bounded(command, project, env, output, deadline)
+              except (OSError, ValueError) as error:
+                  return {"IG006": str(error)}
+
+              findings = {}
+              if event_log.is_file():
+                  with event_log.open(errors="replace") as lines:
+                      events = trace_events(lines, project) if tracer else hook_events(lines)
+                      for event in events:
+                          if rule := classify(event, sandbox, repo, addresses):
+                              findings.setdefault(rule, event[3].strip())
+              if status is None:
+                  findings["IG005"] = "Package installer exceeded 45 seconds."
+              elif status != 0 and not findings:
+                  findings["IG006"] = install_error(output, f"Installer exited {status}")
+              elif not event_log.is_file() or not event_log.stat().st_size:
+                  findings["IG006"] = "The monitor captured no events."
+              return findings
+
+
+      def install_error(log, message):
+          if not log.exists():
+              return message
+          with log.open("rb") as stream:
+              stream.seek(max(0, log.stat().st_size - 4096))
+              lines = stream.read().decode(errors="replace").splitlines()
+          useful = [line.strip() for line in lines if "error" in line.lower()]
+          return message + (f": {useful[-1][:240]}" if useful else "")
+
+
+      def safe_log(value):
+          return "".join(character if character.isprintable() else " " for character in str(value))
+
+
+      def report(dep, rule, evidence):
+          severity, name, reason = RULES[rule]
+          print(f"[FAIL] {rule} ({severity}) — {name}")
+          print(f"  Location: {safe_log(dep.manifest)}:{dep.line}")
+          print(f"  Package:  {safe_log(dep.name)} ({safe_log(dep.spec)})")
+          print(f"  Evidence: {safe_log(evidence)}")
+          print(f"  Why:      {reason}")
+          print("  How to fix:")
+          if rule == "IG006":
+              print(f"    1. Check that {safe_log(dep.name)} can install from an allowed registry or checkout path.")
+          else:
+              print(f'    1. Remove "{safe_log(dep.name)}" from {safe_log(dep.manifest)} (line {dep.line}) and regenerate your lockfile.')
+          print(f'    2. For a verified false positive, add "{safe_log(dep.name)}" to .installguardignore.')
 
 
       def main():
-          print("InstallGuard smoke test")
-
-          print("\nToolchain")
-          for tool in TOOLS:
-              report(tool, [tool, "--version"])
-          report("Python pip module", ["python3", "-m", "pip", "--version"])
-
-          print("\nGit checkout")
-          report("Shallow repository", ["git", "rev-parse", "--is-shallow-repository"])
-          report("HEAD and parents", ["git", "show", "-s", "--format=%H %P", "HEAD"])
-          report("Available refs", ["git", "show-ref", "--head"])
-
-          print("\nPR and Git environment")
-          # Print only revision metadata. The check log is visible to repository readers.
-          for name in REVISION_ENV:
-              value = os.environ.get(name)
-              print(f"  {name}={value!r}" if value else f"  {name}=(unset)")
-          base = os.environ.get("CHAINGUARD_BASE_REVISION")
-          if base:
-              report("Chainguard base commit", [
-                  "git", "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}",
-              ])
-
-          print("\nSyscall tracing")
-          true_command = ["true"] if shutil.which("true") else ["busybox", "true"]
+          start = time.monotonic()
+          base = base_revision()
+          if not base:
+              print("InstallGuard: no usable base revision — skipped | STATUS: PASS")
+              return 0
           try:
-              with tempfile.TemporaryDirectory(prefix="installguard-smoke-", dir="/tmp") as temp:
-                  trace = Path(temp) / "smoke.trace"
-                  if report("strace execution", [
-                      "strace", "-f", "-qq", "-e", "trace=openat,execve", "-o", str(trace),
-                      *true_command,
-                  ]):
-                      if trace.is_file() and trace.stat().st_size:
-                          print("  strace result: PASS (syscall trace captured)")
-                      else:
-                          print("  strace result: FAIL (empty trace)")
-                  else:
-                      print("  strace result: FAIL (see diagnostic above)")
-          except OSError as error:
-              print(f"strace result: FAIL (trace file: {error})")
+              manifests, packages = dependency_diff(base)
+          except (RuntimeError, ValueError, OSError) as error:
+              print("InstallGuard could not read dependency changes: " + safe_log(error))
+              print("STATUS: FAIL")
+              return 1
+          if not packages:
+              print(f"InstallGuard: {manifests} manifests checked, 0 new dependencies — skipped "
+                    f"({time.monotonic() - start:.2f}s) | STATUS: PASS")
+              return 0
+          addresses = registry_addresses()
+          repo = Path.cwd().resolve()
+          failed = 0
+          for package in packages:
+              findings = detonate(package, repo, addresses)
+              failed += bool(findings)
+              for rule, evidence in sorted(findings.items()):
+                  report(package, rule, evidence)
+          print(f"InstallGuard: {manifests} manifests checked, {len(packages)} packages detonated, "
+                f"{failed} flagged ({time.monotonic() - start:.2f}s) | STATUS: {'FAIL' if failed else 'PASS'}")
+          return int(bool(failed))
 
 
-      main()
+      if __name__ == "__main__":
+          raise SystemExit(main())
       PYTHON
-      printf '%s\n' '```' '::end-sandbox-summary::'
-    trigger: [presubmit]
-    timeout: 2m
